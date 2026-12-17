@@ -26,16 +26,16 @@ def ci(x):
 r = pd.read_csv(os.path.join(RES, "runs.csv"))
 
 # Fig 1: lag-return correlation by environment (H1)
-d = r[(r["mode"] == "async") & (r.method == "naive") & (r.K == 4)]
+d = r[(r["mode"] == "async") & (r["method"] == "naive") & (r["K"] == 4)]
 envs = ["survival", "timeout", "fixed"]
-m = [d[d.env == e].rho_lag_ret.mean() for e in envs]
-e95 = [ci(d[d.env == e].rho_lag_ret) for e in envs]
+m = [d[d["env"] == e]["rho_lag_ret"].mean() for e in envs]
+e95 = [ci(d[d["env"] == e]["rho_lag_ret"]) for e in envs]
 fig, ax = plt.subplots(figsize=(6, 3.6), dpi=160)
 x = np.arange(3)
 ax.bar(x, m, width=0.5, color=S1, yerr=e95, ecolor=TEXT2, capsize=4)
 ax.axhline(0, color=TEXT2, lw=1)
 for xi, v in zip(x, m):
-    ax.text(xi, v + (0.05 if v >= 0 else -0.05), f"{v:+.2f}", ha="center",
+    ax.text(float(xi), v + (0.05 if v >= 0 else -0.05), f"{v:+.2f}", ha="center",
             va="bottom" if v >= 0 else "top", color=TEXT)
 ax.set_xticks(x, [ENV_LABEL[e] for e in envs])
 ax.set_ylim(-0.6, 1.0)
@@ -52,14 +52,14 @@ fig, axes = plt.subplots(1, 3, figsize=(11, 3.6), dpi=160)
 series = [("naive", "Naive async", S1), ("tis", "Truncated IS", S2), ("lagstrat", "Lag-stratified baseline", S3)]
 Ks = [1, 2, 4, 8]
 for ax, env in zip(axes, envs):
-    sync = r[(r.env == env) & (r["mode"] == "sync")].auc
+    sync = r[(r["env"] == env) & (r["mode"] == "sync")]["auc"]
     ax.axhline(sync.mean(), color=TEXT2, lw=1.5, ls="--")
     ax.annotate("sync", (8, sync.mean()), xytext=(0, 3), textcoords="offset points",
                 color=TEXT2, ha="center", va="bottom", fontsize=8)
     for meth, lab, col in series:
-        q = r[(r.env == env) & (r["mode"] == "async") & (r.method == meth)]
-        mu = [q[q.K == k].auc.mean() for k in Ks]
-        er = [ci(q[q.K == k].auc) for k in Ks]
+        q = r[(r["env"] == env) & (r["mode"] == "async") & (r["method"] == meth)]
+        mu = [q[q["K"] == k]["auc"].mean() for k in Ks]
+        er = [ci(q[q["K"] == k]["auc"]) for k in Ks]
         ax.errorbar(Ks, mu, yerr=er, color=col, lw=2, marker="o", ms=5, capsize=3, label=lab)
     ax.set_xscale("log", base=2)
     ax.set_xticks(Ks, [str(k) for k in Ks])

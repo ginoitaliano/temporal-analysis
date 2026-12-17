@@ -29,7 +29,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import rankdata
 
 
 @dataclass
@@ -71,7 +71,8 @@ def _spearman(x, y):
     x, y = np.asarray(x), np.asarray(y)
     if len(x) < 3 or np.all(x == x[0]) or np.all(y == y[0]):
         return math.nan
-    return float(spearmanr(x, y).statistic)
+    # Spearman rho = Pearson correlation of average ranks
+    return float(np.corrcoef(rankdata(x), rankdata(y))[0, 1])
 
 
 def grad(batch, logits, version, method, cfg):
