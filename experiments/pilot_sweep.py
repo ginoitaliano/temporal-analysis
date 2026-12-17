@@ -26,9 +26,9 @@ ENV_FACTORY = {
     "fixed": lambda s: FixedHorizon(horizon=40, n_actions=6, seed=s),
 }
 KS = [1, 2, 4, 8]
-METHODS = ["naive", "tis", "lagstrat", "lagstrat_tis", "decay", "drop1"]
+METHODS = ["naive", "tis", "lagstrat", "lagstrat_tis", "decay", "drop1", "specrepair"]
 # Methods also run with shuffled timing (lag decoupled from outcome)
-SHUFFLED_METHODS = ["naive", "tis", "lagstrat", "decay", "drop1"]
+SHUFFLED_METHODS = ["naive", "tis", "lagstrat", "decay", "drop1", "specrepair"]
 CFG = Cfg(batch=32, workers=128, lr=1.0, budget_steps=200_000, eval_every=1_000)
 
 
@@ -47,7 +47,7 @@ def job(args):
     c = pd.DataFrame(curve).assign(**tag)
 
     def col(rows, key):
-        return np.array([x[key] for x in rows], dtype=float)
+        return np.array([x.get(key, np.nan) for x in rows], dtype=float)
 
     steps, rets, wall = col(curve, "steps"), col(curve, "ret"), col(curve, "wall")
     reach = steps[rets >= 0.9]
@@ -63,6 +63,12 @@ def job(args):
         rho_lag_ret=float(np.nanmean(rho_ret)) if np.isfinite(rho_ret).any() else np.nan,
         rho_lag_len=float(np.nanmean(rho_len)) if np.isfinite(rho_len).any() else np.nan,
         n_batches=len(batches),
+        # speculative repair only (NaN otherwise)
+        accept_frac=float(np.nanmean(col(batches, "accept_frac"))) if method == "specrepair" else np.nan,
+        repaired_frac=(float(np.nansum(col(batches, "n_repaired")) / max(np.nansum(col(batches, "n_stale")), 1))
+                       if method == "specrepair" else np.nan),
+        resim_steps_frac=(float(np.nansum(col(batches, "suffix_steps")) / steps[-1])
+                          if method == "specrepair" else np.nan),
     )
     return c, summary
 

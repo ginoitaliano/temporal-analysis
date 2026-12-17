@@ -21,6 +21,7 @@ batch-normalized returns. Variants:
   lagstrat_tis both
   decay        advantage weighted by 0.5 ** lag
   drop1        trajectories with lag > 1 get zero weight
+  specrepair   speculative repair of stale trajectories before the update (see spec_repair)
 """
 from __future__ import annotations
 
@@ -218,10 +219,68 @@ def run_async(env, cfg: Cfg, seed: int, K: float, method: str):
                 idle += 1
         if pending is None and len(buffer) >= cfg.batch:
             batch, buffer = buffer[:cfg.batch], buffer[cfg.batch:]
-            batches.append(batch_stats(batch, version, []))
+            stats = batch_stats(batch, version, [])
+            delay = 0.0
+            if method == "specrepair":
+                batch, rep = repair_batch(env, batch, probs, version, cfg, rng)
+                steps += rep["suffix_steps"]
+                delay = rep["repair_time"]
+                stats.update(rep)
+            batches.append(stats)
             new = logits + cfg.lr * grad(batch, logits, version, method, cfg)
-            pending = (t + cfg.update_cost, new)
+            pending = (t + delay + cfg.update_cost, new)
     return tr.curve, batches
+
+
+def spec_repair(env, traj: Traj, p_cur, rng):
+    """Speculative-decoding repair of a stale trajectory.
+
+    The stale policy is the draft and the current policy is the verifier. Step k is kept
+    with probability min(1, p_cur / p_beh). At the first rejection the action is resampled
+    from the residual max(0, p_cur - p_beh), the game is restored to that step, and the
+    episode is finished with the current policy. The result is an exact sample from p_cur.
+
+    Returns (traj_states, traj_actions, ret, length, j) where j is the rejection index,
+    or j = None if every step was accepted (trajectory unchanged).
+    """
+    S, A = traj.states, traj.actions
+    ratio = p_cur[S, A] / traj.p_beh[S, A]
+    u = rng.random(len(S))
+    rejected = np.flatnonzero(u >= np.minimum(1.0, ratio))
+    if len(rejected) == 0:
+        return S, A, traj.ret, traj.length, None
+    j = int(rejected[0])
+    resid = np.maximum(p_cur[S[j]] - traj.p_beh[S[j]], 0.0)
+    a_new = int(rng.choice(len(resid), p=resid / resid.sum()))
+    s, a, R, L = env.resume(p_cur, rng, S, A, j, a_new)
+    return s, a, R, L, j
+
+
+def repair_batch(env, batch, p_cur, version, cfg, rng):
+    """Repair every stale trajectory in a batch. Repairs run in parallel, so the batch
+    waits for the slowest one. Re-simulated steps count toward the env-step budget."""
+    out, times = [], [0.0]
+    n_stale = n_rej = suffix_steps = stale_steps = kept_steps = 0
+    for tr in batch:
+        if tr.version == version:
+            out.append(tr)
+            continue
+        n_stale += 1
+        stale_steps += tr.length
+        s, a, R, L, j = spec_repair(env, tr, p_cur, rng)
+        if j is None:
+            kept_steps += tr.length
+        else:
+            n_rej += 1
+            kept_steps += j
+            suffix_steps += L - j
+            times.append(episode_time(L - j, cfg, rng))
+        out.append(Traj(s, a, R, L, version, p_cur, tr.start, tr.end))
+    return out, dict(
+        n_stale=n_stale, n_repaired=n_rej, suffix_steps=suffix_steps,
+        accept_frac=kept_steps / stale_steps if stale_steps else math.nan,
+        repair_time=max(times),
+    )
 
 
 def episode_time(length, cfg, rng):

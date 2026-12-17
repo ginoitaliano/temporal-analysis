@@ -19,13 +19,14 @@ Pilot done on a CPU-only discrete-event simulator (numpy, tabular policies). It 
   - FIFO consumption by completion time.
   - Per-episode timing jitter, so even the control has lag variance.
   - GRPO-style REINFORCE with batch-normalized advantages.
-- Learner variants: `naive`, `tis` (truncated importance sampling), `lagstrat` (baseline per lag stratum), `decay` (weight 0.5^lag), `drop1` (zero weight if lag > 1).
+- Learner variants: `naive`, `tis` (truncated importance sampling), `lagstrat` (baseline per lag stratum), `decay` (weight 0.5^lag), `drop1` (zero weight if lag > 1), `specrepair` (speculative repair, below).
 - Causal ablation `async_shuffled`: each episode's wall time is drawn from a pool of recent episode lengths instead of its own length. This keeps the lag distribution but removes the information lag carries about the outcome.
-- Sweep: 3 envs × (sync + 4 K × 6 methods + 4 K × 5 shuffled methods) × 8 seeds = 1,080 runs, 200k env steps each. Runs in about 4 minutes on 2 CPUs.
+- Sweep: 3 envs × (sync + 4 K × 7 methods + 4 K × 6 shuffled methods) × 8 seeds = 1,272 runs, 200k env steps each. Runs in about 5 minutes on 2 CPUs.
 
 ```
 python experiments/pilot_sweep.py --seeds 8 --procs 2   # writes results/runs.csv, results/curves.csv
 python experiments/plot.py                              # writes results/*.png
+python experiments/stress_long_horizon.py --seeds 4     # writes results/stress_runs.csv
 ```
 
 ## Pilot results (8 seeds, 95% CI)
@@ -78,6 +79,57 @@ Truncated IS is lag-agnostic. At K=4 it keeps 98% of synchronous sample efficien
 | timeout | 15.4k | 3.3k |
 | fixed | 10.9k | 2.1k |
 
+### Speculative repair: exact, but not cheaper than TIS. Not supported as a method.
+
+Idea (Yash): treat a stale rollout like a speculative-decoding draft.
+- The current policy verifies the stale rollout step by step and keeps each action with probability min(1, π_cur/π_stale).
+- At the first rejection it resamples from the residual max(0, π_cur − π_stale), restores the game to that step (save-state), and finishes the episode with the current policy.
+- Related: SPEC-RL (arXiv 2509.23232) does this for single-turn LLM RLVR with previous-epoch rollouts as drafts.
+
+Implementation: `tempo/loop.py:spec_repair`, plus `resume` on each game in `tempo/envs.py`.
+- Repairs run in parallel at batch time, and the update waits for the slowest one.
+- Re-simulated steps count against the env-step budget.
+
+Exactness holds. Repaired stale trajectories have the current policy's return distribution:
+
+| game | exact | repaired | z |
+|---|---|---|---|
+| survival | 0.1136 | 0.1142 | +0.88 (vs fresh rollouts, 40k samples) |
+| timeout | 0.77207 | 0.77218 | +0.16 (400k samples) |
+| fixed | 0.3990 | 0.3988 | −0.04 (vs fresh rollouts, 40k samples) |
+
+It is outcome-safe: coupled minus shuffled AUC is within noise at every K in every game.
+
+Per update, it recovers synchronous learning. At 100 updates in survival with K=8, repair reaches 0.293 return vs 0.299 sync and 0.211 naive async.
+
+The cost is what sinks it. AUC at matched env steps, with simulated wall-clock at budget:
+
+| env | K | naive | TIS | spec repair | accept rate | wall: TIS / repair |
+|---|---|---|---|---|---|---|
+| survival | 4 | 0.472 | **0.518** | 0.499 | 0.91 | 3.0k / 8.5k |
+| survival | 8 | 0.434 | **0.500** | 0.479 | 0.85 | 3.0k / 9.2k |
+| timeout | 4 | 0.874 | **0.876** | 0.847 | 0.92 | 2.9k / 3.6k |
+| timeout | 8 | 0.868 | **0.872** | 0.816 | 0.87 | 2.8k / 4.2k |
+| fixed | 4 | 0.842 | **0.844** | 0.740 | 0.66 | 2.1k / 6.4k |
+| fixed | 8 | 0.842 | **0.845** | 0.705 | 0.48 | 2.0k / 6.1k |
+
+Re-simulating suffixes costs 8–33% extra env steps, and waiting for the slowest repair costs 1.3–3× the wall-clock. Acceptance falls with trajectory length times per-step policy shift. Fixed horizon is always 40 steps, so it fares worst.
+
+Stress test (`stress_long_horizon.py`, survival, 4 seeds, 300k steps). Longer horizons and bigger action spaces push importance ratios to extremes, which should favor repair over TIS. AUC at K=8:
+
+| setting | naive | TIS | spec repair | accept rate | wall: TIS / repair |
+|---|---|---|---|---|---|
+| H=40, A=6 | 0.520 | **0.609** | 0.582 | 0.88 | 4.0k / 11.5k |
+| H=40, A=32 | 0.281 | **0.310** | 0.305 | 0.92 | 6.8k / 16.2k |
+| H=120, A=6 | 0.179 | **0.213** | 0.175 | 0.61 | 3.6k / 21.3k |
+| H=120, A=32 | 0.099 | **0.108** | 0.095 | 0.74 | 5.6k / 28.0k |
+
+TIS still wins or ties everywhere. In tabular policies its clipping bias is small, so exactness buys little, and repair pays for it in steps and wall-clock. Two places the toy can't reach could still favor repair:
+- LLM policies, with token-level ratios over 10^5-way vocabularies and thousands of tokens.
+- Repair pipelined in the workers instead of blocking the learner.
+
+Both need the real setup.
+
 ## Limitations
 
 - Tabular policies and toy games. Effect sizes will not transfer directly to LLM / VLM policies.
@@ -90,4 +142,4 @@ Truncated IS is lag-agnostic. At K=4 it keeps 98% of synchronous sample efficien
 1. Port the loop to Craftax (survival, positive coupling) and Sokoban (timeout, negative coupling) with PPO on Lightning Studios. Re-run H1 and the coupled-vs-shuffled ablation.
 2. Async GRPO on a small LLM with per-seed groups, and log lag per token.
 3. Add mid-rollout weight swaps (partial rollouts) and LoongSage-style bounded interruption.
-4. Design a staleness control that is outcome-safe: corrects off-policyness without conditioning on lag.
+4. Staleness control: TIS is the outcome-safe baseline to beat. Speculative repair is exact but costs more here; revisit it only with token-level LLM ratios or pipelined (non-blocking) repair.

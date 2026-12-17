@@ -4,6 +4,9 @@ Each env exposes:
   n_states, n_actions
   rollout(probs, rng) -> (states, actions, ret, length)
   exact_return(probs) -> expected return of the policy (closed form / DP, no sampling noise)
+  resume(probs, rng, states, actions, j, first_action) -> (states, actions, ret, length)
+      restore the game to step j of an existing trajectory (save-state), take
+      first_action there, and finish the episode with `probs`. Steps 0..j-1 are kept.
 
 Hidden "rules" (the correct action per state) are drawn from the env seed, so the
 agent has to learn them.
@@ -34,11 +37,20 @@ class Survival:
         self.correct = r.integers(0, n_actions, size=horizon)
 
     def rollout(self, probs, rng):
+        return self._run(probs, rng, [], [], None)
+
+    def resume(self, probs, rng, states, actions, j, first_action):
+        return self._run(probs, rng, list(states[:j]), list(actions[:j]), first_action)
+
+    def _run(self, probs, rng, states, actions, first_action):
         cum = np.cumsum(probs, axis=1)
+        t0 = len(states)
         u = rng.random((self.H, 2))
-        states, actions = [], []
-        for t in range(self.H):
-            a = min(_sample(cum[t], u[t, 0]), self.n_actions - 1)
+        for t in range(t0, self.H):
+            if t == t0 and first_action is not None:
+                a = int(first_action)
+            else:
+                a = min(_sample(cum[t], u[t, 0]), self.n_actions - 1)
             states.append(t)
             actions.append(a)
             if a != self.correct[t] and u[t, 1] < self.p_die:
@@ -66,12 +78,21 @@ class TimeoutPuzzle:
         self.correct = r.integers(0, n_actions, size=length)
 
     def rollout(self, probs, rng):
+        return self._run(probs, rng, [], [], 0, None)
+
+    def resume(self, probs, rng, states, actions, j, first_action):
+        # states[j] is the position the game was in at step j (save-state)
+        return self._run(probs, rng, list(states[:j]), list(actions[:j]), int(states[j]), first_action)
+
+    def _run(self, probs, rng, states, actions, x, first_action):
         cum = np.cumsum(probs, axis=1)
+        t0 = len(states)
         u = rng.random((self.T, 2))
-        x = 0
-        states, actions = [], []
-        for t in range(self.T):
-            a = min(_sample(cum[x], u[t, 0]), self.n_actions - 1)
+        for t in range(t0, self.T):
+            if t == t0 and first_action is not None:
+                a = int(first_action)
+            else:
+                a = min(_sample(cum[x], u[t, 0]), self.n_actions - 1)
             states.append(x)
             actions.append(a)
             if a == self.correct[x]:
@@ -117,6 +138,14 @@ class FixedHorizon:
         actions = np.array([min(_sample(cum[t], u[t]), self.n_actions - 1) for t in range(self.H)])
         states = np.arange(self.H)
         return states, actions, float(np.mean(actions == self.correct)), self.H
+
+    def resume(self, probs, rng, states, actions, j, first_action):
+        cum = np.cumsum(probs, axis=1)
+        u = rng.random(self.H)
+        new = [int(first_action)] + [min(_sample(cum[t], u[t]), self.n_actions - 1)
+                                     for t in range(j + 1, self.H)]
+        acts = np.concatenate([np.asarray(actions[:j], dtype=int), np.array(new, dtype=int)])
+        return np.arange(self.H), acts, float(np.mean(acts == self.correct)), self.H
 
     def exact_return(self, probs):
         return float(probs[np.arange(self.H), self.correct].mean())
